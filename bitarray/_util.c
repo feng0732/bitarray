@@ -323,6 +323,7 @@ static char sum_table[2][256];
 static char sum_sqr_table[2][256];
 static char xor_table[2][256];
 static char prefix_xor_table[2][256];
+static char bit_reverse_table[256];
 
 static void
 setup_misc_tables(void)
@@ -336,6 +337,7 @@ setup_misc_tables(void)
     setup_table(xor_table[0], 'x');
     setup_table(xor_table[1], 'X');
     setup_prefix_xor(prefix_xor_table);
+    setup_table(bit_reverse_table, 'r');
 }
 
 
@@ -1423,6 +1425,96 @@ byte_length(Py_ssize_t i)
     return n;
 }
 
+/* ----------------------- fast binary stream reader -------------------- */
+
+/* A binary stream consumed one byte at a time.  When the source object
+   supports the buffer protocol (bytes, bytearray, memoryview, ...), the
+   whole stream is read directly from C memory without any per-byte Python
+   calls.  Otherwise a regular Python iterator is used.
+
+   The error conventions are identical in both modes:
+     * exhausted stream        -> StopIteration("unexpected end of stream")
+     * item outside range(256) -> ValueError
+     * non-integer item        -> TypeError
+*/
+typedef struct {
+    PyObject *iter;       /* iterator, or NULL in direct-buffer mode */
+    Py_buffer view;       /* locked buffer, used in direct-buffer mode */
+    const unsigned char *p;   /* current position in direct buffer */
+    const unsigned char *end; /* end of direct buffer */
+} stream_t;
+
+/* Initialize stream from an arbitrary iterable object.
+   Return 0 on success, and -1 on failure (after setting an exception). */
+static int
+stream_init(stream_t *s, PyObject *obj)
+{
+    if (PyObject_GetBuffer(obj, &s->view, PyBUF_SIMPLE) == 0) {
+        /* bytes-like object: keep the buffer locked for the whole decode */
+        s->p = (const unsigned char *) s->view.buf;
+        s->end = s->p + s->view.len;
+        s->iter = NULL;
+        return 0;
+    }
+    PyErr_Clear();  /* not a bytes-like object - fall back to iteration */
+
+    s->iter = PyObject_GetIter(obj);
+    if (s->iter == NULL)
+        return -1;
+    s->p = s->end = NULL;
+    return 0;
+}
+
+static void
+stream_fini(stream_t *s)
+{
+    if (s->iter != NULL)
+        Py_DECREF(s->iter);
+    else
+        PyBuffer_Release(&s->view);
+}
+
+/* Return the next byte in range(256), or -1 after setting an exception. */
+static inline int
+stream_getchar(stream_t *s)
+{
+    if (s->iter == NULL) {
+        if (s->p < s->end)
+            return *s->p++;
+        PyErr_SetString(PyExc_StopIteration, "unexpected end of stream");
+        return -1;
+    }
+    return next_char(s->iter);
+}
+
+/* Read n bytes and return the corresponding non-negative little-endian
+   integer, or -1 after setting an exception. */
+static inline Py_ssize_t
+stream_read_n(stream_t *s, int n)
+{
+    Py_ssize_t i = 0;
+    int j;
+
+    assert(n <= 8);
+    if (s->iter == NULL) {
+        if (s->end - s->p < n) {
+            PyErr_SetString(PyExc_StopIteration,
+                            "unexpected end of stream");
+            return -1;
+        }
+        for (j = 0; j < n; j++)
+            i |= ((Py_ssize_t) s->p[j]) << (8 * j);
+        s->p += n;
+        if (i < 0) {
+            PyErr_Format(PyExc_OverflowError,
+                         "read %d bytes got negative value: %zd", n, i);
+            return -1;
+        }
+        return i;
+    }
+    return read_n(s->iter, n);
+}
+
 /* self[a:b] = 1 */
 static void
 set_span_1(bitarrayobject *self, Py_ssize_t a, Py_ssize_t b)
@@ -2048,14 +2140,14 @@ representation.  This representation is useful for efficiently storing\n\
 sparse bitarrays.  Use `sc_decode()` for decompressing (decoding).");
 
 
-/* read header from 'iter' and set 'endian' and 'nbits', return 0 on success
+/* read header from stream and set 'endian' and 'nbits', return 0 on success
    and -1 on failure (after setting exception) */
 static int
-sc_decode_header(PyObject *iter, int *endian, Py_ssize_t *nbits)
+sc_decode_header(stream_t *s, int *endian, Py_ssize_t *nbits)
 {
     int head, len;
 
-    if ((head = next_char(iter)) < 0)
+    if ((head = stream_getchar(s)) < 0)
         return -1;
 
     if (head & 0xe0) {
@@ -2071,19 +2163,18 @@ sc_decode_header(PyObject *iter, int *endian, Py_ssize_t *nbits)
                      "read %d bytes", (int) sizeof(Py_ssize_t), len);
         return -1;
     }
-    if ((*nbits = read_n(iter, len)) < 0)
+    if ((*nbits = stream_read_n(s, len)) < 0)
         return -1;
 
     return 0;
 }
 
-/* Read k bytes from iter and set elements in bitarray.
+/* Read k raw bytes from the stream into bitarray at byte offset.
    Return the size of offset increment in bytes, or -1 on failure. */
 static Py_ssize_t
-sc_read_raw(bitarrayobject *a, Py_ssize_t offset, PyObject *iter, int k)
+sc_read_raw(bitarrayobject *a, Py_ssize_t offset, stream_t *s, int k)
 {
     char *buff;
-    int i;
 
     assert(1 <= k && k <= 32 * 128);
 
@@ -2094,26 +2185,111 @@ sc_read_raw(bitarrayobject *a, Py_ssize_t offset, PyObject *iter, int k)
         return -1;
     }
     buff = a->ob_item + offset;
-    for (i = 0; i < k; i++) {
-        int c = next_char(iter);
-        if (c < 0)
+    if (s->iter == NULL) {
+        /* direct buffer: bulk copy without any per-byte Python calls */
+        if (k > s->end - s->p) {
+            PyErr_SetString(PyExc_StopIteration,
+                            "unexpected end of stream");
             return -1;
-        buff[i] = (char) c;
+        }
+        memcpy(buff, s->p, (size_t) k);
+        s->p += k;
+    }
+    else {
+        int i;
+        for (i = 0; i < k; i++) {
+            int c = next_char(s->iter);
+            if (c < 0)
+                return -1;
+            buff[i] = (char) c;
+        }
     }
     return k;
 }
 
-/* Read n * k bytes from iter and set elements in bitarray.
+/* Read n * k bytes from the stream and set elements in bitarray.
    Return size of offset increment in bytes, or -1 on failure. */
 static Py_ssize_t
-sc_read_sparse(bitarrayobject *a, Py_ssize_t offset, PyObject *iter,
+sc_read_sparse(bitarrayobject *a, Py_ssize_t offset, stream_t *s,
                int n, int k)
 {
-    assert(1 <= n && n <= 4 && k >= 0);
-    while (k--) {
-        Py_ssize_t i;
+    const int be = IS_BE(a);
+    Py_ssize_t i;
 
-        i = read_n(iter, n);
+    assert(1 <= n && n <= 4 && k >= 0);
+    if (s->iter == NULL) {
+        /* direct buffer: validate the whole index block up front, then set
+           all bits with plain memory accesses (no per-index Python calls) */
+        const Py_ssize_t data_bytes = (Py_ssize_t) n * k;
+        const Py_ssize_t base = 8 * offset;   /* bit offset of this block */
+        const Py_ssize_t block_bits = 8 * (Py_ssize_t) BSI(n);
+        const unsigned char *q, *qend;
+        char *buff = a->ob_item;
+        /* When the whole block lies inside the bitarray, every encoded
+           index is in range by construction, so the per-index nbits check
+           can be skipped.  Only a block straddling the (possibly partial)
+           final segment needs the check to report malformed streams. */
+        const int check_each = base + block_bits > a->nbits;
+
+        if (data_bytes > s->end - s->p) {
+            PyErr_SetString(PyExc_StopIteration,
+                            "unexpected end of stream");
+            return -1;
+        }
+        /* Reject early if the worst-case bit index cannot be represented. */
+        if (offset > (PY_SSIZE_T_MAX - block_bits + 1) / 8) {
+            PyErr_SetString(PyExc_OverflowError, "index overflow");
+            return -1;
+        }
+        q = s->p;
+        qend = q + data_bytes;
+        /* little-endian stores bit i at 1 << (i % 8), big-endian at
+           1 << (7 - i % 8); computing the mask avoids a table load on the
+           scattered-write hot path. */
+#define SC_MASK(bitpos)  (be ? (char) (0x80 >> ((bitpos) & 7))           \
+                             : (char) (1 << ((bitpos) & 7)))
+#define SC_SET_INDEX(bitpos)                                         \
+        do {                                                         \
+            i = (bitpos);                                            \
+            if (check_each && (i < 0 || i >= a->nbits))             \
+                goto index_error;                                    \
+            buff[i >> 3] |= SC_MASK(i);                             \
+        } while (0)
+        switch (n) {               /* dispatch once on the index width */
+        case 1:
+            while (q < qend) {
+                SC_SET_INDEX(base + *q++);
+            }
+            break;
+        case 2:
+            while (q < qend) {
+                SC_SET_INDEX(base + q[0] + ((Py_ssize_t) q[1] << 8));
+                q += 2;
+            }
+            break;
+        case 3:
+            while (q < qend) {
+                SC_SET_INDEX(base + q[0] +
+                    ((Py_ssize_t) q[1] << 8) + ((Py_ssize_t) q[2] << 16));
+                q += 3;
+            }
+            break;
+        default:                  /* n == 4 */
+            while (q < qend) {
+                SC_SET_INDEX(base + q[0] +
+                    ((Py_ssize_t) q[1] << 8) + ((Py_ssize_t) q[2] << 16) +
+                    ((Py_ssize_t) q[3] << 24));
+                q += 4;
+            }
+        }
+#undef SC_SET_INDEX
+#undef SC_MASK
+        s->p = qend;
+        return BSI(n);
+    }
+
+    while (k--) {
+        i = read_n(s->iter, n);
         if (i < 0)
             return -1;
 
@@ -2131,16 +2307,23 @@ sc_read_sparse(bitarrayobject *a, Py_ssize_t offset, PyObject *iter,
         setbit(a, i, 1);
     }
     return BSI(n);
+
+ index_error:
+    /* 'i' holds the offending bit index; reuse the iterator path's message */
+    PyErr_Format(PyExc_ValueError, "decode error (n=%d): %zd >= %zd",
+                 n, i, a->nbits);
+    return -1;
 }
 
-/* Consume iter and set bitarray buffer starting at offset.
-   Return size of offset increment in bytes, or -1 on failure. */
+/* Consume one block from the stream and set bitarray at byte offset.
+   Return size of offset increment in bytes, 0 for the stop byte,
+   or -1 on failure. */
 static Py_ssize_t
-sc_decode_block(bitarrayobject *a, Py_ssize_t offset, PyObject *iter)
+sc_decode_block(bitarrayobject *a, Py_ssize_t offset, stream_t *s)
 {
     int head, k;
 
-    if ((head = next_char(iter)) < 0)
+    if ((head = stream_getchar(s)) < 0)
         return -1;
 
     if (head < 0xa0) {                     /* type 0 - 0x00 .. 0x9f */
@@ -2148,17 +2331,17 @@ sc_decode_block(bitarrayobject *a, Py_ssize_t offset, PyObject *iter)
             return 0;
 
         k = (head <= 0x20) ? head : 32 * (head - 31);
-        return sc_read_raw(a, offset, iter, k);
+        return sc_read_raw(a, offset, s, k);
     }
 
     if (head < 0xc0)                       /* type 1 - 0xa0 .. 0xbf */
-        return sc_read_sparse(a, offset, iter, 1, head - 0xa0);
+        return sc_read_sparse(a, offset, s, 1, head - 0xa0);
 
     if (0xc2 <= head && head <= 0xc4) {    /* type 2 .. 4 - 0xc2 .. 0xc4 */
-        if ((k = next_char(iter)) < 0)     /* index count byte */
+        if ((k = stream_getchar(s)) < 0)   /* index count byte */
             return -1;
 
-        return sc_read_sparse(a, offset, iter, head - 0xc0, k);
+        return sc_read_sparse(a, offset, s, head - 0xc0, k);
     }
 
     PyErr_Format(PyExc_ValueError, "invalid block head: 0x%02x", head);
@@ -2168,27 +2351,26 @@ sc_decode_block(bitarrayobject *a, Py_ssize_t offset, PyObject *iter)
 static PyObject *
 sc_decode(PyObject *module, PyObject *obj)
 {
-    PyObject *iter;
+    stream_t s;
     bitarrayobject *a = NULL;
     Py_ssize_t offset = 0, increase, nbits;
     int endian;
 
-    iter = PyObject_GetIter(obj);
-    if (iter == NULL)
+    if (stream_init(&s, obj) < 0)
         return PyErr_Format(PyExc_TypeError, "'%s' object is not iterable",
                             Py_TYPE(obj)->tp_name);
 
-    if (sc_decode_header(iter, &endian, &nbits) < 0)
+    if (sc_decode_header(&s, &endian, &nbits) < 0)
         goto error;
 
-    /* create bitarray of length nbits */
+    /* create zeroed bitarray of length nbits */
     a = new_bitarray(nbits, Py_None, 0);
     if (a == NULL)
         goto error;
     a->endian = endian;
 
     /* consume blocks until stop byte is encountered */
-    while ((increase = sc_decode_block(a, offset, iter))) {
+    while ((increase = sc_decode_block(a, offset, &s))) {
         if (increase < 0)
             goto error;
         if (increase > PY_SSIZE_T_MAX - offset) {
@@ -2197,11 +2379,11 @@ sc_decode(PyObject *module, PyObject *obj)
         }
         offset += increase;
     }
-    Py_DECREF(iter);
+    stream_fini(&s);
     return (PyObject *) a;
 
  error:
-    Py_DECREF(iter);
+    stream_fini(&s);
     Py_XDECREF((PyObject *) a);
     return NULL;
 }
@@ -2482,34 +2664,149 @@ vl_decode_core(bitarrayobject *a, PyObject *iter)
     return resize_lite(a, i - padding);
 }
 
+/* Fast path for bytes-like streams: the whole encoded stream sits in a
+   contiguous buffer, so it is decoded without any per-byte or per-bit
+   Python calls.  The payload bits form one MSB-first bit stream which is
+   packed into the bitarray with a shift register; for little-endian
+   bitarrays each output byte is bit-reversed.
+   Return 0 on success, or -1 after setting an exception. */
+static int
+vl_decode_buffer(bitarrayobject *a, stream_t *s)
+{
+    const unsigned char *p = s->p;
+    const unsigned char *end = s->end;
+    const int be = IS_BE(a);
+    int c, padding, ntail, j;
+    Py_ssize_t nbits, acc = 0, nacc = 0;
+    char *outp;
+
+    if (p >= end) {
+        PyErr_SetString(PyExc_StopIteration, "unexpected end of stream");
+        return -1;
+    }
+    c = *p++;
+    padding = (c & 0x70) >> HEAD_WIDTH;
+    if (padding > ((c & 0x80) ? 6 : HEAD_WIDTH)) {
+        PyErr_Format(PyExc_ValueError, "invalid head byte: 0x%02x", c);
+        return -1;
+    }
+
+    /* Locate the terminating byte (the first byte without a continuation
+       bit).  'ntail' is the number of bytes following the head byte, i.e.
+       full continuation bytes plus the terminating byte. */
+    ntail = 0;
+    if (c & 0x80) {
+        const unsigned char *q = p;
+        while (q < end && (*q & 0x80))
+            q++;
+        if (q >= end) {
+            PyErr_SetString(PyExc_StopIteration,
+                            "unexpected end of stream");
+            return -1;
+        }
+        ntail = (int) (q - p) + 1;
+    }
+
+    /* Number of valid payload bits:
+         - a single-byte stream keeps HEAD_WIDTH - padding bits in the head
+         - otherwise the head keeps HEAD_WIDTH bits, every tail byte 7,
+           and the last tail byte loses 'padding' bits */
+    nbits = (ntail == 0) ? HEAD_WIDTH - padding
+                         : HEAD_WIDTH + 7 * ntail - padding;
+    if (resize_lite(a, nbits) < 0)
+        return -1;
+    if (nbits == 0) {                     /* empty bitarray, e.g. b'\x40' */
+        s->p = p + ntail;
+        return 0;
+    }
+    outp = a->ob_item;
+
+    /* Pack the MSB-first payload into output bytes.  New bits are appended
+       at the low side of the accumulator; once 8 (or more) bits are present,
+       the oldest complete byte - the bits just below the newly added ones -
+       is emitted.  At most 7 bits remain pending, keeping every shift inside
+       64-bit range. */
+#define VL_PACK(value, width)                       \
+    do {                                            \
+        acc = (acc << (width)) | (value);           \
+        nacc += (width);                            \
+        while (nacc >= 8) {                         \
+            int byte = (int) ((acc >> (nacc - 8)) & 0xff); \
+            *outp++ = be ? (char) byte              \
+                         : bit_reverse_table[byte]; \
+            nacc -= 8;                              \
+        }                                           \
+        acc &= (nacc ? ((1LL << nacc) - 1) : 0);    \
+    } while (0)
+
+    if (ntail == 0) {
+        /* single-byte stream: the head's high HEAD_WIDTH - padding bits of
+           its payload field are valid; right-align them by 'padding' */
+        int width = HEAD_WIDTH - padding;
+        VL_PACK((c >> padding) & ((1 << width) - 1), width);
+    }
+    else {
+        /* the head contributes all HEAD_WIDTH payload bits */
+        VL_PACK(c & ((1 << HEAD_WIDTH) - 1), HEAD_WIDTH);
+        /* full continuation bytes each contribute 7 payload bits */
+        for (j = 0; j < ntail - 1; j++) {
+            c = *p++;
+            VL_PACK(c & 0x7f, 7);
+        }
+        /* terminating byte: only the high 7 - padding payload bits count */
+        c = *p++;
+        VL_PACK((c >> padding) & ((1 << (7 - padding)) - 1), 7 - padding);
+    }
+#undef VL_PACK
+
+    if (nacc) {                        /* partial final output byte:
+                                          the valid bits are its MSBs */
+        int byte = (int) ((acc << (8 - nacc)) & 0xff);
+        if (be)
+            *outp = (char) byte;
+        else
+            *outp = bit_reverse_table[byte];
+    }
+    s->p = p;
+    return 0;
+}
+
 static PyObject *
 vl_decode(PyObject *module, PyObject *args, PyObject *kwds)
 {
     static char *kwlist[] = {"", "endian", NULL};
-    PyObject *obj, *iter, *endian = Py_None;
+    PyObject *obj, *endian = Py_None;
+    stream_t s;
     bitarrayobject *a;
 
     if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|O:vl_decode", kwlist,
                                      &obj, &endian))
         return NULL;
 
-    iter = PyObject_GetIter(obj);
-    if (iter == NULL)
+    if (stream_init(&s, obj) < 0)
         return PyErr_Format(PyExc_TypeError, "'%s' object is not iterable",
                             Py_TYPE(obj)->tp_name);
 
-    a = new_bitarray(ALLOC_BITS, endian, -1);
+    if (s.iter == NULL)
+        /* bytes-like object: decode directly from the locked buffer */
+        a = new_bitarray(0, endian, -1);
+    else
+        a = new_bitarray(ALLOC_BITS, endian, -1);
     if (a == NULL)
         goto error;
 
-    if (vl_decode_core(a, iter) < 0)         /* do actual decoding work */
+    if (s.iter == NULL) {
+        if (vl_decode_buffer(a, &s) < 0)        /* fast path */
+            goto error;
+    }
+    else if (vl_decode_core(a, s.iter) < 0)     /* iterator path */
         goto error;
 
-    Py_DECREF(iter);
+    stream_fini(&s);
     return (PyObject *) a;
 
  error:
-    Py_DECREF(iter);
+    stream_fini(&s);
     Py_XDECREF((PyObject *) a);
     return NULL;
 }

@@ -5,6 +5,10 @@
   * add `util.prefix_xor()` for computing cumulative bit parity
   * add `util.adjacent_xor()`, the inverse of `util.prefix_xor()`
   * fix a thread-safety issue in `.buffer_info()`
+  * speed up `util.sc_decode()` and `util.vl_decode()` for bytes-like
+    streams by decoding directly from the locked buffer instead of going
+    through a per-byte Python iterator; iterator inputs keep the same
+    behavior and error conventions
 
 
 2026-12-02  3.12.5:
